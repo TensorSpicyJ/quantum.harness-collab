@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from typing import Sequence
 
@@ -84,7 +85,40 @@ def _validated_protocol() -> object:
     return protocol
 
 
-def _build_production(training_seed: int) -> tuple[object, list[object]]:
+def _selected_platform() -> str:
+    platform = os.environ.get("ROUTE_C_JAX_PLATFORM", "cpu")
+    if platform not in {"cpu", "gpu"}:
+        raise ValueError("ROUTE_C_JAX_PLATFORM must be 'cpu' or 'gpu'")
+    return platform
+
+
+def _validated_backend(platform: str) -> dict[str, object]:
+    import jax
+
+    default_backend = jax.default_backend()
+    if default_backend != platform:
+        raise RuntimeError(
+            f"requested {platform} JAX backend but default {default_backend}"
+        )
+    try:
+        devices = jax.devices(platform)
+    except Exception as error:
+        raise RuntimeError(
+            f"requested {platform} JAX backend is unavailable"
+        ) from error
+    if not devices or any(device.platform != platform for device in devices):
+        raise RuntimeError(
+            f"requested {platform} JAX backend has no matching device"
+        )
+    return {
+        "backend": default_backend,
+        "devices": [str(device) for device in devices],
+    }
+
+
+def _build_production(
+    training_seed: int, *, platform: str
+) -> tuple[object, list[object]]:
     from scalable_v1.routes.cf_operator_nqs.jax_action import (
         build_family_action_kernel,
     )
@@ -92,7 +126,7 @@ def _build_production(training_seed: int) -> tuple[object, list[object]]:
 
     family = JKCFSeedFamily(n_electrons=6, two_q=15)
     action_kernel = build_family_action_kernel(
-        family, platform="cpu", sector="family"
+        family, platform=platform, sector="family"
     )
     model = CFOperatorNQS.initialize(
         n_electrons=6,
@@ -118,6 +152,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     arguments = _parser().parse_args(argv)
     training_seed = _validate_training_seed(arguments.training_seed)
     protocol = _validated_protocol()
+    platform = _selected_platform()
+    backend = _validated_backend(platform)
     if arguments.run_dir.exists():
         raise FileExistsError(
             f"run directory already exists: {arguments.run_dir}"
@@ -132,13 +168,15 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "batch_size_per_sector": FROZEN_BATCH_SIZE,
                 "chains": FROZEN_CHAINS,
                 "burn_in_sweeps": FROZEN_BURN_IN_SWEEPS,
-                "platform": "cpu",
+                "platform": platform,
+                "jax_backend": backend["backend"],
+                "jax_devices": backend["devices"],
             },
             sort_keys=True,
         ),
         flush=True,
     )
-    model, samplers = _build_production(training_seed)
+    model, samplers = _build_production(training_seed, platform=platform)
     final_record = run_training(
         model=model,
         samplers=samplers,
@@ -152,4 +190,4 @@ if __name__ == "__main__":
     main()
 
 
-__all__ = ["_parser", "main"]
+__all__ = ["_parser", "_selected_platform", "_validated_backend", "main"]

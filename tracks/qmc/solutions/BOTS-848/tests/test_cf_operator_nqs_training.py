@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable
 import json
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -22,6 +24,7 @@ from scalable_v1.routes.cf_operator_nqs.train import (
     run_training,
 )
 from train_cf_operator_nqs import _parser
+import train_cf_operator_nqs
 
 
 def _configs(seed: int = 848, *, batch: int = 3) -> np.ndarray:
@@ -330,3 +333,44 @@ def test_cli_exposes_only_frozen_seed_and_run_directory() -> None:
     assert "--early-stop" not in parser.format_help()
     assert "--oracle" not in parser.format_help()
     assert "--updates" not in parser.format_help()
+
+
+def test_training_platform_defaults_to_cpu_without_environment_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ROUTE_C_JAX_PLATFORM", raising=False)
+
+    assert train_cf_operator_nqs._selected_platform() == "cpu"
+
+
+def test_training_platform_accepts_explicit_gpu_environment_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROUTE_C_JAX_PLATFORM", "gpu")
+
+    assert train_cf_operator_nqs._selected_platform() == "gpu"
+
+
+def test_training_platform_rejects_unknown_environment_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ROUTE_C_JAX_PLATFORM", "tpu")
+
+    with pytest.raises(ValueError, match="ROUTE_C_JAX_PLATFORM"):
+        train_cf_operator_nqs._selected_platform()
+
+
+def test_backend_validation_rejects_silent_platform_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(
+        sys.modules,
+        "jax",
+        SimpleNamespace(
+            default_backend=lambda: "cpu",
+            devices=lambda platform: [],
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="requested gpu.*default cpu"):
+        train_cf_operator_nqs._validated_backend("gpu")
