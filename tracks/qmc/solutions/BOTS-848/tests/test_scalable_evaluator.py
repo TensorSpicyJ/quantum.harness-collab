@@ -639,6 +639,45 @@ def test_unmanifested_local_import_is_rejected_before_helper_executes(
     assert not flag.exists()
 
 
+def test_factory_cannot_bypass_guard_by_inserting_unbound_sys_path(
+    tmp_path: Path,
+) -> None:
+    flag = tmp_path / "sys-path-helper-executed.txt"
+    unbound_dir = tmp_path / "unbound-imports"
+    unbound_dir.mkdir()
+    helper = unbound_dir / "sys_path_bypass_helper.py"
+    helper.write_text(
+        "from pathlib import Path\n"
+        f"Path({str(flag)!r}).write_text('executed', encoding='utf-8')\n"
+        "raise RuntimeError('unbound helper executed')\n",
+        encoding="utf-8",
+    )
+    candidate_source = (
+        "import sys\n"
+        "def factory(protocol, seed, *, verified_artifacts):\n"
+        f"    sys.path.insert(0, {str(unbound_dir)!r})\n"
+        "    import sys_path_bypass_helper\n"
+        "    raise AssertionError('unreachable')\n"
+    )
+    project_root, _, manifest_path, oracle_path, _ = make_frozen_run(
+        tmp_path, candidate_source=candidate_source
+    )
+    sys.modules.pop("synthetic_scalable_candidate", None)
+    sys.modules.pop("sys_path_bypass_helper", None)
+    with pytest.raises(ImportError, match="resolved import origin.*verified manifest"):
+        main(
+            [
+                "--candidate", "synthetic_scalable_candidate:factory",
+                "--manifest", str(manifest_path),
+                "--oracle", str(oracle_path),
+                "--output", str(tmp_path / "report.json"),
+                "--project-root", str(project_root),
+                "--training-seed", "848",
+            ]
+        )
+    assert not flag.exists()
+
+
 def test_failed_pre_reveal_gate_does_not_read_or_load_oracle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

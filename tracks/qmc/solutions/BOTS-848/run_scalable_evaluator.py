@@ -9,6 +9,7 @@ import importlib
 import importlib.abc
 from pathlib import Path
 import sys
+import sysconfig
 from typing import Any
 
 from scalable_v1.audit import sha256_file, verify_manifest
@@ -22,6 +23,7 @@ CandidateFactory = Callable[..., tuple[Any, Any]]
 @dataclass(frozen=True)
 class VerifiedFactoryImport:
     import_root: Path
+    project_root: Path
     allowed_sources: dict[Path, str]
 
 
@@ -76,31 +78,59 @@ def _imported_local_names(
     return found
 
 
-class _VerifiedLocalImportGuard(importlib.abc.MetaPathFinder):
-    def __init__(self, *, import_root: Path, allowed_sources: dict[Path, str]) -> None:
-        self._import_root = import_root
+class _VerifiedOriginImportGuard(importlib.abc.MetaPathFinder):
+    def __init__(
+        self,
+        *,
+        finders: tuple[object, ...],
+        allowed_sources: dict[Path, str],
+        trusted_roots: tuple[Path, ...],
+    ) -> None:
+        self._finders = finders
         self._allowed_sources = allowed_sources
+        self._trusted_roots = trusted_roots
+
+    def _validate_origin(self, fullname: str, origin: object) -> None:
+        if origin is None or origin in {"built-in", "frozen"}:
+            return
+        if not isinstance(origin, str):
+            raise ImportError(f"resolved import origin is invalid: {fullname}")
+        origin_path = Path(origin).resolve()
+        expected = self._allowed_sources.get(origin_path)
+        if expected is not None:
+            if not origin_path.is_file() or sha256_file(origin_path) != expected:
+                raise ImportError(
+                    f"resolved import origin hash differs from verified manifest: {fullname}"
+                )
+            return
+        if any(
+            origin_path == root or root in origin_path.parents
+            for root in self._trusted_roots
+        ):
+            return
+        raise ImportError(
+            f"resolved import origin is not bound by verified manifest: "
+            f"{fullname} ({origin_path})"
+        )
 
     def find_spec(self, fullname, path=None, target=None):
-        local_source = _local_module_source(self._import_root, fullname)
-        if local_source is None:
-            return None
-        expected = self._allowed_sources.get(local_source)
-        if expected is None or sha256_file(local_source) != expected:
-            raise ImportError(
-                f"local import dependency is not bound by verified manifest: {fullname}"
-            )
+        for finder in self._finders:
+            method = getattr(finder, "find_spec", None)
+            if method is None:
+                continue
+            spec = method(fullname, path, target)
+            if spec is not None:
+                self._validate_origin(fullname, getattr(spec, "origin", None))
+                return spec
         return None
 
 
 @contextmanager
 def verified_import_environment(binding: VerifiedFactoryImport):
-    guard = _VerifiedLocalImportGuard(
-        import_root=binding.import_root,
-        allowed_sources=binding.allowed_sources,
-    )
     original_path = list(sys.path)
+    original_meta_path = list(sys.meta_path)
     root = binding.import_root.resolve()
+    project_root = binding.project_root.resolve()
     retained = []
     for entry in original_path:
         try:
@@ -108,15 +138,33 @@ def verified_import_environment(binding: VerifiedFactoryImport):
         except OSError:
             retained.append(entry)
             continue
-        if resolved != root and root not in resolved.parents and resolved not in root.parents:
+        project_related = (
+            resolved == project_root
+            or project_root in resolved.parents
+            or resolved in project_root.parents
+        )
+        if not project_related:
             retained.append(entry)
+    trusted_roots = {
+        Path(sys.base_prefix).resolve(),
+        Path(sys.prefix).resolve(),
+        *(
+            Path(value).resolve()
+            for value in sysconfig.get_paths().values()
+            if isinstance(value, str) and value
+        ),
+    }
+    guard = _VerifiedOriginImportGuard(
+        finders=tuple(original_meta_path),
+        allowed_sources=binding.allowed_sources,
+        trusted_roots=tuple(sorted(trusted_roots, key=str)),
+    )
     sys.path[:] = [str(root), *retained]
-    sys.meta_path.insert(0, guard)
+    sys.meta_path[:] = [guard]
     try:
         yield
     finally:
-        if guard in sys.meta_path:
-            sys.meta_path.remove(guard)
+        sys.meta_path[:] = original_meta_path
         sys.path[:] = original_path
 
 
@@ -229,11 +277,13 @@ def verified_factory_import_root(
             require_local(imported_name, imported_path)
 
     allowed_sources = {
-        path.resolve(): digest
-        for _, (path, digest) in verified_sources.items()
-        if path.resolve() == import_root or import_root in path.resolve().parents
+        path.resolve(): digest for _, (path, digest) in verified_sources.items()
     }
-    return VerifiedFactoryImport(import_root=import_root, allowed_sources=allowed_sources)
+    return VerifiedFactoryImport(
+        import_root=import_root,
+        project_root=root,
+        allowed_sources=allowed_sources,
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
