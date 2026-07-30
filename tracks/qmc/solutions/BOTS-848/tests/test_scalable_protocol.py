@@ -17,6 +17,9 @@ FROZEN_PROTOCOL_SHA256 = (
 def test_protocol_bytes_match_the_route_c_training_artifacts() -> None:
     assert hashlib.sha256(PROTOCOL_PATH.read_bytes()).hexdigest() == FROZEN_PROTOCOL_SHA256
     assert load_protocol().sha256 == FROZEN_PROTOCOL_SHA256
+    attributes = Path(__file__).parents[5] / ".gitattributes"
+    rule = "tracks/qmc/solutions/BOTS-848/scalable_v1/protocol.json -text"
+    assert attributes.read_text(encoding="utf-8").splitlines() == [rule]
 
 
 def test_protocol_freezes_physics_and_budget() -> None:

@@ -6,13 +6,12 @@ import json
 import os
 from pathlib import Path
 import sys
-import types
 from typing import Any
 
 import numpy as np
 import pytest
 
-from scalable_v1.audit import AuditResult, freeze_manifest
+from scalable_v1.audit import AuditResult, freeze_manifest, sha256_file
 from scalable_v1.contracts import (
     ConstructionCertificate,
     ResourceMetrics,
@@ -26,7 +25,7 @@ from scalable_v1.evaluator import (
     write_json_report,
 )
 from scalable_v1.protocol import ProtocolConfig, load_protocol
-from run_scalable_evaluator import load_factory, main
+from run_scalable_evaluator import load_factory, main, verified_factory_import_root
 
 
 @dataclass
@@ -110,13 +109,16 @@ class FakeDiagnostics:
 
 
 def make_frozen_run(
-    tmp_path: Path, *, tamper_checkpoint: bool = False
+    tmp_path: Path,
+    *,
+    tamper_checkpoint: bool = False,
+    candidate_source: str = "VALUE = 1\n",
 ) -> tuple[Path, Path, Path, Path, ProtocolConfig]:
     project_root = tmp_path / "project"
     run_dir = project_root / "run"
     run_dir.mkdir(parents=True)
-    source = project_root / "candidate.py"
-    source.write_text("VALUE = 1\n", encoding="utf-8")
+    source = project_root / "synthetic_scalable_candidate.py"
+    source.write_text(candidate_source, encoding="utf-8")
     artifacts = {
         "checkpoint": run_dir / "checkpoint.bin",
         "optimizer_state": run_dir / "optimizer.bin",
@@ -498,18 +500,18 @@ def test_write_json_report_preserves_old_target_when_replace_fails(
 def test_cli_roundtrip_with_an_in_memory_synthetic_factory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project_root, _, manifest_path, oracle_path, protocol = make_frozen_run(tmp_path)
-    module = types.ModuleType("synthetic_scalable_candidate")
-    factory_calls: list[tuple[str, int, Path]] = []
-
-    def factory(
-        received_protocol: ProtocolConfig, seed: int, *, verified_artifacts: dict[str, Path]
-    ) -> tuple[FakeCandidate, FakeDiagnostics]:
-        factory_calls.append((received_protocol.sha256, seed, verified_artifacts["checkpoint"]))
-        return FakeCandidate(), FakeDiagnostics()
-
-    module.factory = factory  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, module.__name__, module)
+    module_name = "synthetic_scalable_candidate"
+    candidate_source = (
+        f"from {__name__} import FakeCandidate, FakeDiagnostics\n"
+        "factory_calls = []\n"
+        "def factory(protocol, seed, *, verified_artifacts):\n"
+        "    factory_calls.append((protocol.sha256, seed, verified_artifacts['checkpoint']))\n"
+        "    return FakeCandidate(), FakeDiagnostics()\n"
+    )
+    project_root, _, manifest_path, oracle_path, protocol = make_frozen_run(
+        tmp_path, candidate_source=candidate_source
+    )
+    sys.modules.pop(module_name, None)
     output = tmp_path / "cli" / "report.json"
 
     exit_code = main(
@@ -530,8 +532,11 @@ def test_cli_roundtrip_with_an_in_memory_synthetic_factory(
     )
 
     restored = json.loads(output.read_text(encoding="utf-8"))
+    imported = sys.modules.pop(module_name)
     assert exit_code == 0
-    assert factory_calls == [(protocol.sha256, 848, (manifest_path.parent / "checkpoint.bin").resolve())]
+    assert imported.factory_calls == [
+        (protocol.sha256, 848, (manifest_path.parent / "checkpoint.bin").resolve())
+    ]
     assert restored["schema_version"] == "challenge-15-scalable-v1.0"
     assert len(restored["protocol_sha256"]) == 64
     assert restored["blindness"]["human_blind"] is False
@@ -552,6 +557,50 @@ def test_cli_roundtrip_with_an_in_memory_synthetic_factory(
 def test_load_factory_rejects_a_non_module_factory_specification() -> None:
     with pytest.raises(ValueError, match="module:factory"):
         load_factory("synthetic_scalable_candidate")
+
+
+def test_unmanifested_factory_module_is_rejected_before_top_level_executes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, _, manifest_path, oracle_path, _ = make_frozen_run(tmp_path)
+    flag = tmp_path / "factory-executed.txt"
+    malicious = project_root / "unbound_candidate.py"
+    malicious.write_text(
+        "from pathlib import Path\n"
+        f"Path({str(flag)!r}).write_text('executed', encoding='utf-8')\n"
+        "raise RuntimeError('top-level executed')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(project_root))
+    with pytest.raises(ValueError, match="factory source.*manifest"):
+        main(
+            [
+                "--candidate", "unbound_candidate:factory",
+                "--manifest", str(manifest_path),
+                "--oracle", str(oracle_path),
+                "--output", str(tmp_path / "report.json"),
+                "--project-root", str(project_root),
+                "--training-seed", "848",
+            ]
+        )
+    assert not flag.exists()
+
+
+def test_unmanifested_parent_initializer_is_rejected_before_import(tmp_path: Path) -> None:
+    project_root = tmp_path / "project"
+    package = project_root / "candidate_package"
+    package.mkdir(parents=True)
+    initializer = package / "__init__.py"
+    initializer.write_text("raise RuntimeError('must not execute')\n", encoding="utf-8")
+    module = package / "adapter.py"
+    module.write_text("def factory():\n    return None\n", encoding="utf-8")
+    relative = module.relative_to(project_root).as_posix()
+    with pytest.raises(ValueError, match="parent package.*manifest"):
+        verified_factory_import_root(
+            "candidate_package.adapter:factory",
+            project_root=project_root,
+            verified_sources={relative: (module.resolve(), sha256_file(module))},
+        )
 
 
 def test_failed_pre_reveal_gate_does_not_read_or_load_oracle(

@@ -12,6 +12,7 @@ from scalable_v1.routes.cf_operator_nqs.evaluation import (
     CFOperatorStateHandle,
     load_checkpoint_parameters,
     load_resource_metrics,
+    _relative_residual,
     factory,
 )
 from prepare_cf_operator_nqs_evaluation import prepare_evaluation_manifest
@@ -139,6 +140,29 @@ def test_resource_record_mismatch_or_incomplete_smoke_is_rejected(tmp_path: Path
         load_resource_metrics(path, training_seed=848, protocol_sha256=PROTOCOL_SHA, platform="cpu")
 
 
+def test_factory_rejects_resource_path_not_bound_by_verified_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    checkpoint_path = tmp_path / "checkpoint.npz"
+    checkpoint(checkpoint_path)
+    resource_path = tmp_path / "resource.json"
+    resource(resource_path)
+    verified_resource = tmp_path / "verified-resource.json"
+    resource(verified_resource)
+    monkeypatch.setenv("ROUTE_C_CHECKPOINT", str(checkpoint_path))
+    monkeypatch.setenv("ROUTE_C_RESOURCE_RECORD", str(resource_path))
+    monkeypatch.setenv("ROUTE_C_JAX_PLATFORM", "cpu")
+    with pytest.raises(ValueError, match="resource.*verified manifest"):
+        factory(
+            frozen_protocol(),
+            848,
+            verified_artifacts={
+                "checkpoint": checkpoint_path,
+                "resource_record": verified_resource,
+            },
+        )
+
+
 class BrokenProbeModel(FakeModel):
     def amplitudes(self, configs):
         values = np.asarray(configs)
@@ -171,6 +195,13 @@ def test_diagnostics_detect_local_u1_breaking_and_report_ladder_probe():
     assert result["tower_ladder_residual"] == pytest.approx(0.125)
 
 
+def test_relative_residual_is_scale_stable_for_identical_tiny_vectors():
+    tiny = np.asarray([1.0e-200 + 1.0e-200j, -1.0e-200j])
+    assert _relative_residual(tiny, tiny.copy()) == 0.0
+    with pytest.raises(ValueError, match="zero amplitudes"):
+        _relative_residual(np.zeros(2), np.zeros(2))
+
+
 def write_run(run_dir: Path, *, zero_ground=False, lines=2048):
     run_dir.mkdir()
     parameters = np.ones(452)
@@ -183,7 +214,12 @@ def write_run(run_dir: Path, *, zero_ground=False, lines=2048):
         training_seed=np.asarray(848),
         first_moment=np.ones(452),
         second_moment=np.ones(452),
+        beta1=np.asarray(0.9),
+        beta2=np.asarray(0.999),
+        epsilon=np.asarray(1.0e-8),
     )
+    resource(run_dir / "resource-record.json")
+    parameter_norm = float(np.linalg.norm(parameters))
     with (run_dir / "training.jsonl").open("w", encoding="utf-8") as handle:
         for update in range(1, lines + 1):
             handle.write(json.dumps({
@@ -200,7 +236,7 @@ def write_run(run_dir: Path, *, zero_ground=False, lines=2048):
                 "l2_expectations": [0.0, 6.0, 6.0, 6.0, 6.0, 6.0],
                 "raw_gradient_norm": 1.0,
                 "clipped_gradient_norm": 1.0,
-                "parameter_norm": 1.0,
+                "parameter_norm": parameter_norm,
                 "samplers": [
                     {
                         "sector": sector,
@@ -219,11 +255,11 @@ def test_prepare_rejects_incomplete_log_and_zero_operator_head(tmp_path: Path):
     incomplete = tmp_path / "incomplete"
     write_run(incomplete, lines=2047)
     with pytest.raises(ValueError, match="2048"):
-        prepare_evaluation_manifest(incomplete, project_root=Path(__file__).parents[5], attempt="test", protocol=frozen_protocol())
+        prepare_evaluation_manifest(incomplete, project_root=Path(__file__).parents[5], attempt="test", protocol=frozen_protocol(), resource_record=incomplete / "resource-record.json")
     degenerate = tmp_path / "degenerate"
     write_run(degenerate, zero_ground=True)
     with pytest.raises(ValueError, match="operator coefficients"):
-        prepare_evaluation_manifest(degenerate, project_root=Path(__file__).parents[5], attempt="test", protocol=frozen_protocol())
+        prepare_evaluation_manifest(degenerate, project_root=Path(__file__).parents[5], attempt="test", protocol=frozen_protocol(), resource_record=degenerate / "resource-record.json")
 
 
 def test_prepare_rejects_nonzero_raw_heads_with_zero_actual_coefficients(tmp_path: Path):
@@ -239,6 +275,7 @@ def test_prepare_rejects_nonzero_raw_heads_with_zero_actual_coefficients(tmp_pat
             project_root=Path(__file__).parents[5],
             attempt="test",
             protocol=frozen_protocol(),
+            resource_record=run_dir / "resource-record.json",
         )
 
 
@@ -265,7 +302,63 @@ def test_prepare_rejects_metadata_only_training_log(tmp_path: Path):
             project_root=Path(__file__).parents[5],
             attempt="test",
             protocol=frozen_protocol(),
+            resource_record=run_dir / "resource-record.json",
         )
+
+
+def test_prepare_rejects_optimizer_constants_and_checkpoint_log_norm_mismatch(tmp_path: Path):
+    bad_optimizer = tmp_path / "bad-optimizer"
+    write_run(bad_optimizer)
+    np.savez(
+        bad_optimizer / "optimizer-state.npz",
+        update=np.asarray(2048),
+        training_seed=np.asarray(848),
+        first_moment=np.ones(452),
+        second_moment=np.ones(452),
+        beta1=np.asarray(0.8),
+        beta2=np.asarray(0.999),
+        epsilon=np.asarray(1.0e-8),
+    )
+    with pytest.raises(ValueError, match="beta1"):
+        prepare_evaluation_manifest(
+            bad_optimizer,
+            project_root=Path(__file__).parents[5],
+            attempt="test",
+            protocol=frozen_protocol(),
+            resource_record=bad_optimizer / "resource-record.json",
+        )
+
+    bad_norm = tmp_path / "bad-norm"
+    write_run(bad_norm)
+    log_path = bad_norm / "training.jsonl"
+    rows = log_path.read_text(encoding="utf-8").splitlines()
+    final = json.loads(rows[-1])
+    final["parameter_norm"] += 1.0
+    rows[-1] = json.dumps(final)
+    log_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="parameter norm"):
+        prepare_evaluation_manifest(
+            bad_norm,
+            project_root=Path(__file__).parents[5],
+            attempt="test",
+            protocol=frozen_protocol(),
+            resource_record=bad_norm / "resource-record.json",
+        )
+
+
+def test_prepare_hashes_honest_over_budget_resource_record(tmp_path: Path):
+    run_dir = tmp_path / "over-budget-resource"
+    write_run(run_dir)
+    resource(run_dir / "resource-record.json", wall_seconds=8000.0)
+    manifest = prepare_evaluation_manifest(
+        run_dir,
+        project_root=Path(__file__).parents[5],
+        attempt="test",
+        protocol=frozen_protocol(),
+        resource_record=run_dir / "resource-record.json",
+    )
+    payload = json.loads(manifest.read_text(encoding="utf-8"))
+    assert payload["auxiliary_artifacts"][0]["role"] == "resource_record"
 
 
 def test_prepare_manifest_verifies_and_preserves_training_bytes(tmp_path: Path):
@@ -278,6 +371,7 @@ def test_prepare_manifest_verifies_and_preserves_training_bytes(tmp_path: Path):
         project_root=Path(__file__).parents[5],
         attempt="test",
         protocol=frozen_protocol(),
+        resource_record=run_dir / "resource-record.json",
     )
     assert {path.name: sha256_file(path) for path in artifacts} == before
     result = verify_manifest(manifest, project_root=Path(__file__).parents[5], protocol=frozen_protocol(), expected_training_seed=848)

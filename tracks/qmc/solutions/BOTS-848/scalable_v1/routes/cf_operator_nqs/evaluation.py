@@ -92,6 +92,8 @@ def load_resource_metrics(
         raise ValueError("resource record protocol mismatch")
     if payload.get("training_seed") != training_seed:
         raise ValueError("resource record seed mismatch")
+    if not isinstance(platform, str) or platform not in {"cpu", "gpu"}:
+        raise ValueError("resource record platform must be cpu or gpu")
     if payload.get("platform") != platform:
         raise ValueError("resource record platform mismatch")
     if payload.get("n8_smoke_complete") is not True:
@@ -191,10 +193,16 @@ def _random_configs(rng: np.random.Generator, count: int) -> np.ndarray:
 def _relative_residual(actual: np.ndarray, expected: np.ndarray) -> float:
     if actual.shape != expected.shape or not np.all(np.isfinite(actual)) or not np.all(np.isfinite(expected)):
         raise ValueError("diagnostic probe returned invalid amplitude shape or values")
-    scale = max(float(np.linalg.norm(actual)), float(np.linalg.norm(expected)))
-    if not math.isfinite(scale) or scale <= np.finfo(float).tiny:
+    scale = max(float(np.max(np.abs(actual))), float(np.max(np.abs(expected))))
+    if not math.isfinite(scale) or scale == 0.0:
         raise ValueError("diagnostic probe produced only zero amplitudes")
-    return float(np.linalg.norm(actual - expected) / scale)
+    scaled_actual = actual / scale
+    scaled_expected = expected / scale
+    denominator = max(
+        float(np.linalg.norm(scaled_actual)),
+        float(np.linalg.norm(scaled_expected)),
+    )
+    return float(np.linalg.norm(scaled_actual - scaled_expected) / denominator)
 
 
 class CFOperatorDiagnosticProvider:
@@ -306,11 +314,16 @@ def factory(protocol, training_seed: int, *, verified_artifacts: Mapping[str, Pa
     checkpoint_path = Path(values[CHECKPOINT_ENV]).resolve()
     if checkpoint_path != Path(verified_artifacts["checkpoint"]).resolve():
         raise ValueError("checkpoint environment path is not the verified manifest artifact")
+    if "resource_record" not in verified_artifacts:
+        raise ValueError("verified manifest resource record is required")
+    resource_path = Path(values[RESOURCE_ENV]).resolve()
+    if resource_path != Path(verified_artifacts["resource_record"]).resolve():
+        raise ValueError("resource path is not the verified manifest artifact")
     parameters = load_checkpoint_parameters(
         checkpoint_path, training_seed=training_seed, protocol_sha256=protocol.sha256
     )
     resources = load_resource_metrics(
-        Path(values[RESOURCE_ENV]), training_seed=training_seed, protocol_sha256=protocol.sha256, platform=platform
+        resource_path, training_seed=training_seed, protocol_sha256=protocol.sha256, platform=platform
     )
     from .jax_action import build_family_action_kernel
 

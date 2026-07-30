@@ -19,6 +19,7 @@ class AuditResult:
     manifest_sha256: str
     artifact_bytes: int = 0
     artifact_paths: Mapping[str, Path] | None = None
+    source_files: Mapping[str, tuple[Path, str]] | None = None
 
 
 def sha256_file(path: Path) -> str:
@@ -52,6 +53,7 @@ def freeze_manifest(
     training_seed: int,
     source_files: list[Path],
     artifact_files: dict[str, Path],
+    auxiliary_files: dict[str, Path] | None = None,
 ) -> Path:
     run_dir = Path(run_dir).resolve()
     project_root = Path(project_root).resolve()
@@ -59,6 +61,11 @@ def freeze_manifest(
     expected_roles = {"checkpoint", "optimizer_state", "training_log"}
     if set(artifact_files) != expected_roles:
         raise ValueError("artifact roles must be checkpoint, optimizer_state, training_log")
+    auxiliaries = {} if auxiliary_files is None else dict(auxiliary_files)
+    if set(auxiliaries) & expected_roles or any(
+        not isinstance(role, str) or not role for role in auxiliaries
+    ):
+        raise ValueError("auxiliary artifact roles must be nonempty and distinct")
 
     sources = []
     for source_file in source_files:
@@ -81,6 +88,17 @@ def freeze_manifest(
             }
         )
 
+    auxiliary_artifacts = []
+    for role, auxiliary_file in auxiliaries.items():
+        auxiliary_path = Path(auxiliary_file).resolve()
+        auxiliary_artifacts.append(
+            {
+                "role": role,
+                "path": auxiliary_path.relative_to(run_dir).as_posix(),
+                "sha256": sha256_file(auxiliary_path),
+            }
+        )
+
     payload = {
         "schema_version": "challenge-15-frozen-manifest-v1",
         "route": route,
@@ -95,6 +113,8 @@ def freeze_manifest(
         "source_files": sources,
         "artifacts": artifacts,
     }
+    if auxiliary_artifacts:
+        payload["auxiliary_artifacts"] = auxiliary_artifacts
     manifest_path = run_dir / "training-manifest.json"
     serialized = json.dumps(
         payload,
@@ -166,15 +186,24 @@ def verify_manifest(
     forbidden_prefixes = protocol.oracle["forbidden_module_prefixes"]
     forbidden_fragments = protocol.oracle["forbidden_path_fragments"]
     root = Path(project_root).resolve()
+    verified_sources: dict[str, tuple[Path, str]] = {}
+    seen_source_paths: set[str] = set()
     for item in source_items:
-        source_path = (root / item["path"]).resolve()
+        relative = item.get("path") if isinstance(item, dict) else None
+        digest = item.get("sha256") if isinstance(item, dict) else None
+        if not isinstance(relative, str) or relative in seen_source_paths:
+            issues.append("source path must be a unique string")
+            continue
+        seen_source_paths.add(relative)
+        source_path = (root / relative).resolve()
         if (
             root not in source_path.parents
             or not source_path.is_file()
-            or sha256_file(source_path) != item.get("sha256")
+            or sha256_file(source_path) != digest
         ):
             issues.append(f"source hash mismatch or path escape: {source_path}")
             continue
+        verified_sources[relative] = (source_path, str(digest))
         source = source_path.read_text(encoding="utf-8")
         for module in sorted(imported_modules(source)):
             if any(
@@ -213,10 +242,46 @@ def verify_manifest(
         if isinstance(role, str):
             artifact_paths[role] = artifact_path
 
+    auxiliary_items = payload.get("auxiliary_artifacts", [])
+    if not isinstance(auxiliary_items, list):
+        issues.append("auxiliary artifacts must be a list")
+        auxiliary_items = []
+    auxiliary_roles: set[str] = set()
+    for item in auxiliary_items:
+        if not isinstance(item, dict):
+            issues.append("auxiliary artifact entry must be an object")
+            continue
+        role = item.get("role")
+        relative = item.get("path")
+        if (
+            not isinstance(role, str)
+            or not role
+            or role in auxiliary_roles
+            or role in expected_roles
+            or not isinstance(relative, str)
+        ):
+            issues.append("auxiliary artifact roles/paths are invalid")
+            continue
+        auxiliary_roles.add(role)
+        auxiliary_path = (run_root / relative).resolve()
+        if (
+            run_root not in auxiliary_path.parents
+            or not auxiliary_path.is_file()
+            or sha256_file(auxiliary_path) != item.get("sha256")
+        ):
+            issues.append(
+                f"auxiliary artifact hash mismatch or path escape ({role}): "
+                f"{auxiliary_path}"
+            )
+            continue
+        artifact_bytes += auxiliary_path.stat().st_size
+        artifact_paths[role] = auxiliary_path
+
     return AuditResult(
         valid=not issues,
         issues=tuple(issues),
         manifest_sha256=sha256_file(manifest_path),
         artifact_bytes=artifact_bytes,
         artifact_paths=artifact_paths,
+        source_files=verified_sources,
     )

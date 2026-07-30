@@ -12,7 +12,10 @@ import numpy as np
 
 from scalable_v1.audit import freeze_manifest, sha256_file
 from scalable_v1.protocol import load_protocol
-from scalable_v1.routes.cf_operator_nqs.evaluation import load_checkpoint_parameters
+from scalable_v1.routes.cf_operator_nqs.evaluation import (
+    load_checkpoint_parameters,
+    load_resource_metrics,
+)
 from scalable_v1.routes.cf_operator_nqs.model import CFOperatorNQS
 from scalable_v1.routes.cf_operator_nqs.train import (
     EXPECTED_PROTOCOL_SHA256,
@@ -33,13 +36,25 @@ def _optimizer_metadata(path: Path, training_seed: int) -> None:
                     raise ValueError(f"optimizer {name} is invalid")
             if "protocol_sha256" in archive and np.asarray(archive["protocol_sha256"]).item() != EXPECTED_PROTOCOL_SHA256:
                 raise ValueError("optimizer protocol mismatch")
+            for name, expected in (
+                ("beta1", 0.9),
+                ("beta2", 0.999),
+                ("epsilon", 1.0e-8),
+            ):
+                value = np.asarray(archive[name])
+                if (
+                    value.shape != ()
+                    or not np.isfinite(value.item())
+                    or float(value.item()) != expected
+                ):
+                    raise ValueError(f"optimizer {name} mismatch")
     except (OSError, KeyError, ValueError) as error:
         raise ValueError(f"invalid optimizer state: {error}") from error
     if seed != training_seed or update != FROZEN_UPDATES:
         raise ValueError("optimizer seed/update mismatch")
 
 
-def _training_log(path: Path, training_seed: int) -> None:
+def _training_log(path: Path, training_seed: int) -> dict[str, object]:
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError) as error:
@@ -135,9 +150,17 @@ def _training_log(path: Path, training_seed: int) -> None:
         checkpoint_due = expected_update % 128 == 0
         if row.get("checkpoint") is not checkpoint_due:
             raise ValueError("training log checkpoint cadence mismatch")
+    return json.loads(lines[-1])
 
 
-def prepare_evaluation_manifest(run_dir: Path, *, project_root: Path, attempt: str, protocol=None) -> Path:
+def prepare_evaluation_manifest(
+    run_dir: Path,
+    *,
+    project_root: Path,
+    attempt: str,
+    resource_record: Path,
+    protocol=None,
+) -> Path:
     target = Path(run_dir).resolve()
     root = Path(project_root).resolve()
     checkpoint = target / "checkpoint.npz"
@@ -172,7 +195,29 @@ def prepare_evaluation_manifest(run_dir: Path, *, project_root: Path, attempt: s
             "both Route C ground/excited operator coefficients must be nonzero"
         )
     _optimizer_metadata(optimizer, training_seed)
-    _training_log(training_log, training_seed)
+    final_row = _training_log(training_log, training_seed)
+    checkpoint_norm = float(np.linalg.norm(parameters))
+    if not math.isclose(
+        float(final_row["parameter_norm"]),
+        checkpoint_norm,
+        rel_tol=1.0e-12,
+        abs_tol=1.0e-12,
+    ):
+        raise ValueError("checkpoint and training log parameter norm mismatch")
+
+    resource_path = Path(resource_record).resolve()
+    try:
+        resource_payload = json.loads(resource_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid resource record: {error}") from error
+    if not isinstance(resource_payload, dict):
+        raise ValueError("resource record must be an object")
+    load_resource_metrics(
+        resource_path,
+        training_seed=training_seed,
+        protocol_sha256=EXPECTED_PROTOCOL_SHA256,
+        platform=resource_payload.get("platform"),
+    )
 
     solution_root = root / "tracks" / "qmc" / "solutions" / "BOTS-848"
     runtime_root = solution_root / "scalable_v1" / "routes" / "cf_operator_nqs"
@@ -185,6 +230,8 @@ def prepare_evaluation_manifest(run_dir: Path, *, project_root: Path, attempt: s
             solution_root / "scalable_v1" / "evaluator.py",
             solution_root / "scalable_v1" / "audit.py",
             solution_root / "scalable_v1" / "gates.py",
+            solution_root / "scalable_v1" / "__init__.py",
+            solution_root / "scalable_v1" / "routes" / "__init__.py",
         ]
     )
     selected_protocol = load_protocol() if protocol is None else protocol
@@ -204,6 +251,7 @@ def prepare_evaluation_manifest(run_dir: Path, *, project_root: Path, attempt: s
             "optimizer_state": optimizer,
             "training_log": training_log,
         },
+        auxiliary_files={"resource_record": resource_path},
     )
 
 
@@ -212,9 +260,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--run-dir", required=True, type=Path)
     parser.add_argument("--project-root", required=True, type=Path)
     parser.add_argument("--attempt", required=True)
+    parser.add_argument("--resource-record", required=True, type=Path)
     arguments = parser.parse_args(argv)
     manifest = prepare_evaluation_manifest(
-        arguments.run_dir, project_root=arguments.project_root, attempt=arguments.attempt
+        arguments.run_dir,
+        project_root=arguments.project_root,
+        attempt=arguments.attempt,
+        resource_record=arguments.resource_record,
     )
     print(json.dumps({"manifest_path": str(manifest), "manifest_sha256": sha256_file(manifest)}, sort_keys=True))
     return 0

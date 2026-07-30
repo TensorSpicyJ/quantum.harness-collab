@@ -74,6 +74,35 @@ def test_clean_manifest_freezes_and_verifies_candidate_artifacts(tmp_path: Path)
     assert result.artifact_paths == {
         role: path.resolve() for role, path in artifacts.items()
     }
+    assert result.source_files == {
+        "candidate.py": (candidate.resolve(), sha256_file(candidate))
+    }
+
+
+def test_auxiliary_resource_record_is_hashed_and_tamper_rejected(tmp_path: Path) -> None:
+    project_root, run_dir, candidate, artifacts = make_files(tmp_path)
+    resource_record = run_dir / "resource-record.json"
+    resource_record.write_text('{"n8_smoke_complete":true}\n', encoding="utf-8")
+    protocol = load_protocol()
+    manifest_path = freeze_manifest(
+        run_dir=run_dir,
+        project_root=project_root,
+        route="cf_operator_nqs",
+        attempt="test",
+        protocol=protocol,
+        selected_update=2048,
+        training_seed=848,
+        source_files=[candidate],
+        artifact_files=artifacts,
+        auxiliary_files={"resource_record": resource_record},
+    )
+    clean = verify_manifest(manifest_path, project_root=project_root, protocol=protocol)
+    assert clean.valid
+    assert clean.artifact_paths["resource_record"] == resource_record.resolve()
+    resource_record.write_text('{"n8_smoke_complete":false}\n', encoding="utf-8")
+    tampered = verify_manifest(manifest_path, project_root=project_root, protocol=protocol)
+    assert not tampered.valid
+    assert any("auxiliary artifact hash" in issue for issue in tampered.issues)
 
 
 def test_freeze_manifest_preserves_old_target_when_atomic_replace_fails(
