@@ -603,6 +603,42 @@ def test_unmanifested_parent_initializer_is_rejected_before_import(tmp_path: Pat
         )
 
 
+def test_unmanifested_local_import_is_rejected_before_helper_executes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flag = tmp_path / "helper-executed.txt"
+    candidate_source = (
+        "import unbound_local_helper\n"
+        "def factory(protocol, seed, *, verified_artifacts):\n"
+        "    raise AssertionError('factory must not run')\n"
+    )
+    project_root, _, manifest_path, oracle_path, _ = make_frozen_run(
+        tmp_path, candidate_source=candidate_source
+    )
+    helper = project_root / "unbound_local_helper.py"
+    helper.write_text(
+        "from pathlib import Path\n"
+        f"Path({str(flag)!r}).write_text('executed', encoding='utf-8')\n"
+        "raise RuntimeError('helper top-level executed')\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(project_root))
+    sys.modules.pop("synthetic_scalable_candidate", None)
+    sys.modules.pop("unbound_local_helper", None)
+    with pytest.raises(ValueError, match="local import dependency.*manifest"):
+        main(
+            [
+                "--candidate", "synthetic_scalable_candidate:factory",
+                "--manifest", str(manifest_path),
+                "--oracle", str(oracle_path),
+                "--output", str(tmp_path / "report.json"),
+                "--project-root", str(project_root),
+                "--training-seed", "848",
+            ]
+        )
+    assert not flag.exists()
+
+
 def test_failed_pre_reveal_gate_does_not_read_or_load_oracle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

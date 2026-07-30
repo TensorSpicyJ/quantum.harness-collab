@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
 import importlib
+import importlib.abc
 from pathlib import Path
 import sys
 from typing import Any
@@ -13,6 +17,107 @@ from scalable_v1.protocol import ProtocolConfig, load_protocol
 
 
 CandidateFactory = Callable[..., tuple[Any, Any]]
+
+
+@dataclass(frozen=True)
+class VerifiedFactoryImport:
+    import_root: Path
+    allowed_sources: dict[Path, str]
+
+
+def _local_module_source(import_root: Path, module_name: str) -> Path | None:
+    parts = module_name.split(".")
+    module_file = import_root.joinpath(*parts).with_suffix(".py")
+    package_file = import_root.joinpath(*parts, "__init__.py")
+    matches = [path.resolve() for path in (module_file, package_file) if path.is_file()]
+    if len(matches) > 1:
+        raise ValueError(f"ambiguous local import dependency: {module_name}")
+    return matches[0] if matches else None
+
+
+def _module_name_for_path(import_root: Path, source_path: Path) -> tuple[str, bool]:
+    relative = source_path.relative_to(import_root)
+    if relative.name == "__init__.py":
+        return ".".join(relative.parts[:-1]), True
+    return ".".join((*relative.parts[:-1], relative.stem)), False
+
+
+def _imported_local_names(
+    source_path: Path, *, module_name: str, is_package: bool, import_root: Path
+) -> set[str]:
+    try:
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, SyntaxError) as error:
+        raise ValueError(f"cannot parse verified factory dependency: {source_path}") from error
+    package_parts = module_name.split(".") if is_package else module_name.split(".")[:-1]
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        candidates: list[str] = []
+        if isinstance(node, ast.Import):
+            candidates.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                remove = node.level - 1
+                if remove > len(package_parts):
+                    raise ValueError("relative import escapes verified package")
+                prefix = package_parts[: len(package_parts) - remove]
+                base_parts = [*prefix, *((node.module or "").split("."))]
+            else:
+                base_parts = (node.module or "").split(".")
+            base_parts = [part for part in base_parts if part]
+            if base_parts:
+                candidates.append(".".join(base_parts))
+                candidates.extend(
+                    ".".join((*base_parts, alias.name)) for alias in node.names
+                )
+        for candidate in candidates:
+            if candidate and _local_module_source(import_root, candidate) is not None:
+                found.add(candidate)
+    return found
+
+
+class _VerifiedLocalImportGuard(importlib.abc.MetaPathFinder):
+    def __init__(self, *, import_root: Path, allowed_sources: dict[Path, str]) -> None:
+        self._import_root = import_root
+        self._allowed_sources = allowed_sources
+
+    def find_spec(self, fullname, path=None, target=None):
+        local_source = _local_module_source(self._import_root, fullname)
+        if local_source is None:
+            return None
+        expected = self._allowed_sources.get(local_source)
+        if expected is None or sha256_file(local_source) != expected:
+            raise ImportError(
+                f"local import dependency is not bound by verified manifest: {fullname}"
+            )
+        return None
+
+
+@contextmanager
+def verified_import_environment(binding: VerifiedFactoryImport):
+    guard = _VerifiedLocalImportGuard(
+        import_root=binding.import_root,
+        allowed_sources=binding.allowed_sources,
+    )
+    original_path = list(sys.path)
+    root = binding.import_root.resolve()
+    retained = []
+    for entry in original_path:
+        try:
+            resolved = Path(entry or ".").resolve()
+        except OSError:
+            retained.append(entry)
+            continue
+        if resolved != root and root not in resolved.parents and resolved not in root.parents:
+            retained.append(entry)
+    sys.path[:] = [str(root), *retained]
+    sys.meta_path.insert(0, guard)
+    try:
+        yield
+    finally:
+        if guard in sys.meta_path:
+            sys.meta_path.remove(guard)
+        sys.path[:] = original_path
 
 
 def _factory_parts(specification: str) -> tuple[str, str]:
@@ -46,7 +151,7 @@ def verified_factory_import_root(
     *,
     project_root: Path,
     verified_sources: dict[str, tuple[Path, str]],
-) -> Path:
+) -> VerifiedFactoryImport:
     """Resolve and bind factory code without importing or finding its spec."""
 
     module_name, _ = _factory_parts(specification)
@@ -73,19 +178,28 @@ def verified_factory_import_root(
     if import_root != root and root not in import_root.parents:
         raise ValueError("factory import root escapes project root")
 
-    required: dict[str, Path] = {module_name: module_path}
-    for depth in range(1, len(parts)):
-        package_name = ".".join(parts[:depth])
-        initializer = import_root.joinpath(*parts[:depth], "__init__.py")
-        if initializer.is_file():
-            required[package_name] = initializer.resolve()
-    if is_package:
-        required[module_name] = module_path
+    required: dict[str, Path] = {}
+
+    def require_local(local_name: str, local_path: Path) -> None:
+        required[local_name] = local_path.resolve()
+        local_parts = local_name.split(".")
+        for depth in range(1, len(local_parts)):
+            package_name = ".".join(local_parts[:depth])
+            initializer = import_root.joinpath(*local_parts[:depth], "__init__.py")
+            if initializer.is_file():
+                required[package_name] = initializer.resolve()
+
+    require_local(module_name, module_path)
 
     if module_name in sys.modules:
         raise ValueError("factory module must not be loaded before source verification")
 
-    for package_name, required_path in required.items():
+    checked: set[str] = set()
+    while True:
+        pending = [(name, path) for name, path in required.items() if name not in checked]
+        if not pending:
+            break
+        package_name, required_path = pending[0]
         relative = required_path.relative_to(root).as_posix()
         binding = verified_sources.get(relative)
         if (
@@ -93,16 +207,33 @@ def verified_factory_import_root(
             or binding[0].resolve() != required_path
             or sha256_file(required_path) != binding[1]
         ):
-            raise ValueError(
-                f"factory source or parent package is not bound by verified manifest: "
-                f"{relative}"
-            )
+            kind = "factory source or parent package" if package_name == module_name or package_name in module_name else "local import dependency"
+            raise ValueError(f"{kind} is not bound by verified manifest: {relative}")
         loaded = sys.modules.get(package_name)
         if loaded is not None:
             loaded_file = getattr(loaded, "__file__", None)
             if loaded_file is None or Path(loaded_file).resolve() != required_path:
                 raise ValueError("loaded factory module does not match verified manifest")
-    return import_root
+        checked.add(package_name)
+        dependency_name, dependency_is_package = _module_name_for_path(
+            import_root, required_path
+        )
+        for imported_name in _imported_local_names(
+            required_path,
+            module_name=dependency_name,
+            is_package=dependency_is_package,
+            import_root=import_root,
+        ):
+            imported_path = _local_module_source(import_root, imported_name)
+            assert imported_path is not None
+            require_local(imported_name, imported_path)
+
+    allowed_sources = {
+        path.resolve(): digest
+        for _, (path, digest) in verified_sources.items()
+        if path.resolve() == import_root or import_root in path.resolve().parents
+    }
+    return VerifiedFactoryImport(import_root=import_root, allowed_sources=allowed_sources)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -131,31 +262,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     if not audit.valid or audit.artifact_paths is None or audit.source_files is None:
         raise ValueError(f"manifest audit failed before factory: {'; '.join(audit.issues)}")
-    import_root = verified_factory_import_root(
+    import_binding = verified_factory_import_root(
         arguments.candidate,
         project_root=arguments.project_root,
         verified_sources=dict(audit.source_files),
     )
-    sys.path.insert(0, str(import_root))
-    try:
+    with verified_import_environment(import_binding):
         factory = load_factory(arguments.candidate)
-    finally:
-        sys.path.pop(0)
-    candidate, diagnostics = factory(
-        protocol,
-        arguments.training_seed,
-        verified_artifacts=dict(audit.artifact_paths),
-    )
-    record = evaluate_candidate(
-        candidate=candidate,
-        diagnostics=diagnostics,
-        protocol=protocol,
-        manifest_path=arguments.manifest,
-        project_root=arguments.project_root,
-        oracle_path=arguments.oracle,
-        training_seed=arguments.training_seed,
-        progress=lambda message: print(message, flush=True),
-    )
+        candidate, diagnostics = factory(
+            protocol,
+            arguments.training_seed,
+            verified_artifacts=dict(audit.artifact_paths),
+        )
+        record = evaluate_candidate(
+            candidate=candidate,
+            diagnostics=diagnostics,
+            protocol=protocol,
+            manifest_path=arguments.manifest,
+            project_root=arguments.project_root,
+            oracle_path=arguments.oracle,
+            training_seed=arguments.training_seed,
+            progress=lambda message: print(message, flush=True),
+        )
     write_json_report(record, arguments.output)
     return 0 if record["gates"]["scalable_v1_pass"] is True else 1
 
