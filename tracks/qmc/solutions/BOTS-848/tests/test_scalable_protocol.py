@@ -9,6 +9,14 @@ from scalable_v1.protocol import load_protocol
 
 
 PROTOCOL_PATH = Path(__file__).parents[1] / "scalable_v1" / "protocol.json"
+FROZEN_PROTOCOL_SHA256 = (
+    "716383e208a186c338b1f2b8a15257b7708c176cc90811d24b1930e477f33f95"
+)
+
+
+def test_protocol_bytes_match_the_route_c_training_artifacts() -> None:
+    assert hashlib.sha256(PROTOCOL_PATH.read_bytes()).hexdigest() == FROZEN_PROTOCOL_SHA256
+    assert load_protocol().sha256 == FROZEN_PROTOCOL_SHA256
 
 
 def test_protocol_freezes_physics_and_budget() -> None:

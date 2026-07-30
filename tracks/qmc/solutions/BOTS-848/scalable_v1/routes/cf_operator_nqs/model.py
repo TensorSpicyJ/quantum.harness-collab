@@ -145,6 +145,13 @@ class CFOperatorNQS:
     def _coefficients(self, head: _ComplexHead) -> np.ndarray:
         return self._hidden() @ head.complex_weights + head.complex_bias
 
+    def operator_coefficients(self, sector_index: int) -> np.ndarray:
+        """Return the three actual scalar-operator coefficients for a sector."""
+
+        return self._coefficients(self._head(sector_index)).astype(
+            np.complex128, copy=True
+        )
+
     def _validated_action(
         self, configs: object
     ) -> tuple[np.ndarray, np.ndarray]:

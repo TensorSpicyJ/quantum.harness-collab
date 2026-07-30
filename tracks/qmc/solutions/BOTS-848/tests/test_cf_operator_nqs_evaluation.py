@@ -160,6 +160,17 @@ def test_diagnostics_detect_broken_exchange_and_rotation_model():
     assert np.all(np.isfinite(list(result.values())))
 
 
+def test_diagnostics_detect_local_u1_breaking_and_report_ladder_probe():
+    provider = CFOperatorDiagnosticProvider(
+        model=BrokenProbeModel(),
+        family=object(),
+        ladder_residual_fn=lambda tower: 0.125,
+    )
+    result = provider.evaluate(None, seed=29, swap_probes=2, rotation_probes=3)
+    assert result["lll_residual"] > 1.0e-6
+    assert result["tower_ladder_residual"] == pytest.approx(0.125)
+
+
 def write_run(run_dir: Path, *, zero_ground=False, lines=2048):
     run_dir.mkdir()
     parameters = np.ones(452)
@@ -176,9 +187,29 @@ def write_run(run_dir: Path, *, zero_ground=False, lines=2048):
     with (run_dir / "training.jsonl").open("w", encoding="utf-8") as handle:
         for update in range(1, lines + 1):
             handle.write(json.dumps({
+                "schema": "route-c-training-update-v1",
                 "protocol_sha256": PROTOCOL_SHA,
                 "training_seed": 848,
                 "update": update,
+                "optimizer_updates": 2048,
+                "batch_size_per_sector": 512,
+                "sector_energies": [1.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+                "ground_energy": 1.0,
+                "excited_energy": 2.0,
+                "gap": 1.0,
+                "l2_expectations": [0.0, 6.0, 6.0, 6.0, 6.0, 6.0],
+                "raw_gradient_norm": 1.0,
+                "clipped_gradient_norm": 1.0,
+                "parameter_norm": 1.0,
+                "samplers": [
+                    {
+                        "sector": sector,
+                        "proposals": 10,
+                        "accepted": 5,
+                        "acceptance_rate": 0.5,
+                    }
+                    for sector in range(6)
+                ],
                 "checkpoint": update % 128 == 0,
                 "checkpoint_selection": "final_update",
             }) + "\n")
@@ -191,8 +222,50 @@ def test_prepare_rejects_incomplete_log_and_zero_operator_head(tmp_path: Path):
         prepare_evaluation_manifest(incomplete, project_root=Path(__file__).parents[5], attempt="test", protocol=frozen_protocol())
     degenerate = tmp_path / "degenerate"
     write_run(degenerate, zero_ground=True)
-    with pytest.raises(ValueError, match="operator head"):
+    with pytest.raises(ValueError, match="operator coefficients"):
         prepare_evaluation_manifest(degenerate, project_root=Path(__file__).parents[5], attempt="test", protocol=frozen_protocol())
+
+
+def test_prepare_rejects_nonzero_raw_heads_with_zero_actual_coefficients(tmp_path: Path):
+    run_dir = tmp_path / "zero-coefficients"
+    write_run(run_dir)
+    parameters = np.zeros(452)
+    parameters[192:320] = 1.0
+    parameters[322:450] = 1.0
+    checkpoint(run_dir / "checkpoint.npz", parameters=parameters)
+    with pytest.raises(ValueError, match="operator coefficients"):
+        prepare_evaluation_manifest(
+            run_dir,
+            project_root=Path(__file__).parents[5],
+            attempt="test",
+            protocol=frozen_protocol(),
+        )
+
+
+def test_prepare_rejects_metadata_only_training_log(tmp_path: Path):
+    run_dir = tmp_path / "metadata-only"
+    write_run(run_dir)
+    with (run_dir / "training.jsonl").open("w", encoding="utf-8") as handle:
+        for update in range(1, 2049):
+            handle.write(
+                json.dumps(
+                    {
+                        "protocol_sha256": PROTOCOL_SHA,
+                        "training_seed": 848,
+                        "update": update,
+                        "checkpoint": update % 128 == 0,
+                        "checkpoint_selection": "final_update",
+                    }
+                )
+                + "\n"
+            )
+    with pytest.raises(ValueError, match="schema"):
+        prepare_evaluation_manifest(
+            run_dir,
+            project_root=Path(__file__).parents[5],
+            attempt="test",
+            protocol=frozen_protocol(),
+        )
 
 
 def test_prepare_manifest_verifies_and_preserves_training_bytes(tmp_path: Path):
