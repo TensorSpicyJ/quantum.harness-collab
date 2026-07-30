@@ -52,3 +52,49 @@ def test_cofactor_family_rejects_wrong_shape() -> None:
             family,
             np.ones((2, 3), dtype=np.complex128),
         )
+
+
+@pytest.mark.parametrize("sector_index", range(6))
+def test_cofactor_single_sector_matches_family(sector_index: int) -> None:
+    family = JKCFSeedFamily(n_electrons=3, two_q=6)
+    config = _configs(3)[0]
+
+    actual = cofactor_seed_family_amplitudes(
+        family,
+        config,
+        sector_indices=(sector_index,),
+    )
+    expected = cofactor_seed_family_amplitudes(family, config)
+
+    assert actual.shape == (1,)
+    np.testing.assert_allclose(
+        actual[0],
+        expected[sector_index],
+        rtol=1.0e-12,
+        atol=1.0e-300,
+    )
+
+
+@pytest.mark.parametrize("sector_index", range(1, 6))
+def test_cofactor_single_term_contributions_sum_to_sector(sector_index: int) -> None:
+    family = JKCFSeedFamily(n_electrons=3, two_q=6)
+    config = _configs(3)[0]
+    total_m = sector_index - 3
+
+    contributions = [
+        cofactor_seed_family_amplitudes(
+            family,
+            config,
+            sector_indices=(sector_index,),
+            coupling_term_indices=(term_index,),
+        )[0]
+        for term_index in range(len(family._couplings[total_m]))
+    ]
+    expected = cofactor_seed_family_amplitudes(family, config)[sector_index]
+
+    np.testing.assert_allclose(
+        sum(contributions),
+        expected,
+        rtol=1.0e-12,
+        atol=1.0e-300,
+    )

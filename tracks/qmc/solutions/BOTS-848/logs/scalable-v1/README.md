@@ -40,11 +40,11 @@ each has its own `a01` through `a05` implementation-attempt counter.
   produced.
 - [Attempt a03](s02c-a03.md) used the a02 fast exact JAX family action and
   added the shared one-layer Operator-NQS model, eight-chain SU(2) Metropolis
-  sampler, and frozen 2048-update trainer. Canonical tests and production
-  startup passed,
-  but the user-directed cutoff stopped seeds `848/1848/2848` at updates
-  `46/25/19`, before checkpoint update `128`.  The partial JSONL traces are
-  diagnostics only and are not a Challenge result.
+  sampler, and frozen 2048-update trainer. A later GPU backend completed all
+  three 2048-update runs, but all exceeded the frozen remote wall limit. N=8
+  action smoke remained incomplete at the final cutoff, the oracle stayed
+  closed, and the final coupling-term kernel split was tested but not
+  independently reviewed. The attempt is not a Challenge result.
 
 Attempts a04 and a05 remain available. Route C is not `route-stopped` or
 `route-frozen`; resumption must preserve the frozen contract and complete a

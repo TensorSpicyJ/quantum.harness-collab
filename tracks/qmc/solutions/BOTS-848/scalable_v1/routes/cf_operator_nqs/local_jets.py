@@ -146,8 +146,11 @@ def local_pair_seed_jets(
     family: JKCFSeedFamily,
     configs: object,
     pairs: object,
+    *,
+    sector_indices: tuple[int, ...] = (0, 1, 2, 3, 4, 5),
+    coupling_term_indices: tuple[int | None, ...] | None = None,
 ) -> object:
-    """Return coefficients with shape ``(6,B,P,5,5)``."""
+    """Return requested-sector coefficients with shape ``(S,B,P,5,5)``."""
 
     checked = jnp.asarray(configs, dtype=jnp.complex128)
     pair_indices = jnp.asarray(pairs, dtype=jnp.int32)
@@ -178,11 +181,15 @@ def local_pair_seed_jets(
     result = _cofactor_seed_family_amplitudes(
         family,
         lifted,
+        sector_indices=sector_indices,
+        coupling_term_indices=coupling_term_indices,
         xp=namespace,
     )
     if not isinstance(result, LocalPairJet):
         raise TypeError("local cofactor evaluation did not return a LocalPairJet")
-    return result.coefficients.reshape(6, batch, pair_count, _WIDTH, _WIDTH)
+    return result.coefficients.reshape(
+        len(sector_indices), batch, pair_count, _WIDTH, _WIDTH
+    )
 
 
 __all__ = ["LocalPairJet", "local_pair_seed_jets"]

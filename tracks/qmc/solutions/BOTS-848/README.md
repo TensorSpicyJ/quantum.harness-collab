@@ -46,7 +46,10 @@ Larger systems, thermodynamic extrapolation, chiral-metric response, and Landau-
 - Every frozen Benchmark v0 gate passes. The candidate uses ED-sized exact `L^2` projection and Ritz optimization, so larger-N scalability and the final challenge research contribution remain future work rather than part of the v0 claim.
 - Scalable v1 Step 1 is complete: the audit-first evaluator is available through [run_scalable_evaluator.py](run_scalable_evaluator.py).
 - Route C now has an exact one-layer strict-LLL Operator-NQS implementation
-  and a frozen N=6 trainer.  Its SCNet production launch passed startup and
-  optimizer-update admission, but the user-directed cutoff stopped all three
-  seeds at updates `46/25/19`, before the first checkpoint.  These partial
-  traces are diagnostics only and are not a scalable-v1 or Challenge result.
+  and three completed frozen 2048-update GPU trainings.  Their SCNet wall times
+  (`8281/8280/8810 s`) all exceed the frozen `7200 s` remote limit.  N=8 still
+  lacks a completed smoke: the sector split failed at `1400 > 1024` CUDA
+  arguments, while the tested coupling-term split was cancelled at cutoff
+  before producing an N=8 result.  The oracle remained closed.  Route C is
+  training-complete construction evidence, not a scalable-v1 or Challenge
+  result.

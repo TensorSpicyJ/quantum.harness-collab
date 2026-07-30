@@ -164,7 +164,7 @@ def build_family_action_kernel(
     coefficients = jnp.asarray(raw_coefficients, dtype=jnp.complex128)
     self_scalars = jnp.asarray(raw_self_scalars, dtype=jnp.complex128)
     scale = jnp.asarray(raw_scale, dtype=jnp.float64)
-    selected = jnp.asarray(_SECTORS[sector], dtype=jnp.int32)
+    selected = _SECTORS[sector]
     pairs = jnp.asarray(
         [
             (first, second)
@@ -174,41 +174,73 @@ def build_family_action_kernel(
         dtype=jnp.int32,
     )
 
-    def batch_function(configs: jax.Array) -> tuple[jax.Array, jax.Array]:
-        seed_jets = jnp.take(
-            local_pair_seed_jets(family, configs, pairs),
-            selected,
-            axis=0,
-        )
-        seed_values = jnp.transpose(seed_jets[:, :, 0, 0, 0], (1, 0))
-        first_spinors = configs[:, pairs[:, 0], :]
-        second_spinors = configs[:, pairs[:, 1], :]
-        functionals = _pair_functionals(
-            first_spinors,
-            second_spinors,
-            coefficients,
-            scale,
-            homogeneous_degree=family.two_q,
-        )
-        pair_actions = jnp.einsum(
-            "rbpij,sbpij->srbp",
-            functionals,
-            seed_jets,
-        )
-        summed = jnp.sum(pair_actions, axis=-1)
-        actions = jnp.transpose(summed, (2, 0, 1)) + (
-            family.n_electrons * seed_values[:, :, None] * self_scalars[None, None, :]
-        )
-        return seed_values, actions
+    def single_contribution_batch_function(
+        sector_index: int,
+        term_index: int | None,
+    ) -> Callable[[jax.Array], tuple[jax.Array, jax.Array]]:
+        def batch_function(configs: jax.Array) -> tuple[jax.Array, jax.Array]:
+            seed_jets = local_pair_seed_jets(
+                family,
+                configs,
+                pairs,
+                sector_indices=(sector_index,),
+                coupling_term_indices=(term_index,),
+            )[0]
+            seed_values = seed_jets[:, 0, 0, 0]
+            first_spinors = configs[:, pairs[:, 0], :]
+            second_spinors = configs[:, pairs[:, 1], :]
+            functionals = _pair_functionals(
+                first_spinors,
+                second_spinors,
+                coefficients,
+                scale,
+                homogeneous_degree=family.two_q,
+            )
+            pair_actions = jnp.einsum(
+                "rbpij,bpij->rbp",
+                functionals,
+                seed_jets,
+            )
+            summed = jnp.sum(pair_actions, axis=-1).T
+            actions = summed + (
+                family.n_electrons * seed_values[:, None] * self_scalars[None, :]
+            )
+            return seed_values[:, None], actions[:, None, :]
 
-    compiled = jax.jit(batch_function)
+        return batch_function
+
+    compiled_by_sector = []
+    for sector_index in selected:
+        if sector_index == 0:
+            term_indices: tuple[int | None, ...] = (None,)
+        else:
+            total_m = sector_index - 3
+            term_indices = tuple(range(len(family._couplings[total_m])))
+        compiled_by_sector.append(
+            tuple(
+                jax.jit(single_contribution_batch_function(sector_index, term_index))
+                for term_index in term_indices
+            )
+        )
 
     def placed_kernel(configs: object) -> tuple[jax.Array, jax.Array]:
         placed = jax.device_put(
             jnp.asarray(configs, dtype=jnp.complex128),
             device,
         )
-        return compiled(placed)
+        results = []
+        for sector_kernels in compiled_by_sector:
+            contributions = tuple(kernel(placed) for kernel in sector_kernels)
+            results.append(
+                (
+                    sum(item[0] for item in contributions),
+                    sum(item[1] for item in contributions),
+                )
+            )
+        return (
+            jnp.concatenate(tuple(item[0] for item in results), axis=1),
+            jnp.concatenate(tuple(item[1] for item in results), axis=1),
+        )
 
     return placed_kernel
 

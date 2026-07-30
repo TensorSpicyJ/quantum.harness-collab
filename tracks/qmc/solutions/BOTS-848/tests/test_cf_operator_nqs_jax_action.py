@@ -3,6 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from scalable_v1.routes.cf_operator_nqs import jax_action
 from scalable_v1.routes.cf_operator_nqs.coordinate_action import (
     evaluate_seed_and_actions,
 )
@@ -95,3 +96,49 @@ def test_jax_action_rejects_missing_platform() -> None:
             platform="not-a-platform",
             sector="family",
         )
+
+
+def test_family_kernel_traces_six_single_sector_seed_kernels(monkeypatch) -> None:
+    family = JKCFSeedFamily(n_electrons=2, two_q=3)
+    configs = _configs(seed=3848, batch=1, n_electrons=2)
+    seen: list[tuple[tuple[int, ...], tuple[int | None, ...]]] = []
+    real_local_pair_seed_jets = jax_action.local_pair_seed_jets
+
+    def recording_local_pair_seed_jets(
+        family,
+        configs,
+        pairs,
+        *,
+        sector_indices,
+        coupling_term_indices,
+    ):
+        seen.append((tuple(sector_indices), tuple(coupling_term_indices)))
+        return real_local_pair_seed_jets(
+            family,
+            configs,
+            pairs,
+            sector_indices=sector_indices,
+            coupling_term_indices=coupling_term_indices,
+        )
+
+    monkeypatch.setattr(
+        jax_action,
+        "local_pair_seed_jets",
+        recording_local_pair_seed_jets,
+    )
+
+    seeds, actions = build_family_action_kernel(
+        family,
+        platform="cpu",
+        sector="family",
+    )(configs)
+    seeds.block_until_ready()
+    actions.block_until_ready()
+
+    expected = [((0,), (None,))]
+    for sector_index, total_m in enumerate(range(-2, 3), start=1):
+        expected.extend(
+            ((sector_index,), (term_index,))
+            for term_index in range(len(family._couplings[total_m]))
+        )
+    assert seen == expected

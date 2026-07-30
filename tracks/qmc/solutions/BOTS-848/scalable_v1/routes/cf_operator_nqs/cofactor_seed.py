@@ -146,24 +146,67 @@ def cofactor_seed_family_amplitudes(
     family: JKCFSeedFamily,
     spinors: object,
     *,
+    sector_indices: tuple[int, ...] = (0, 1, 2, 3, 4, 5),
+    coupling_term_indices: tuple[int | None, ...] | None = None,
     xp: Any = np,
 ) -> object:
-    """Return ``(L0M0,L2M-2,...,L2M2)`` from explicit JK cofactors."""
+    """Return requested sectors from explicit division-free JK cofactors."""
 
     if not isinstance(family, JKCFSeedFamily):
         raise TypeError("family must be a JKCFSeedFamily")
+    if (
+        not isinstance(sector_indices, tuple)
+        or not sector_indices
+        or any(
+            isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < 6
+            for index in sector_indices
+        )
+    ):
+        raise ValueError("sector_indices must be a nonempty tuple of integers in 0..5")
+    selected_terms = (
+        (None,) * len(sector_indices)
+        if coupling_term_indices is None
+        else coupling_term_indices
+    )
+    if not isinstance(selected_terms, tuple) or len(selected_terms) != len(
+        sector_indices
+    ):
+        raise ValueError("coupling_term_indices must match sector_indices")
+    for sector_index, term_index in zip(sector_indices, selected_terms, strict=True):
+        if sector_index == 0:
+            if term_index is not None:
+                raise ValueError("ground sector has no coupling term index")
+            continue
+        total_m = _L2_COMPONENTS[sector_index - 1]
+        if (
+            term_index is not None
+            and (
+                isinstance(term_index, bool)
+                or not isinstance(term_index, int)
+                or not 0 <= term_index < len(family._couplings[total_m])
+            )
+        ):
+            raise ValueError("coupling term index is out of range")
     checked = xp.asarray(spinors)
     expected_shape = (family.n_electrons, 2)
     if tuple(checked.shape) != expected_shape:
         raise ValueError(f"spinor shape must be {expected_shape}")
 
-    return _cofactor_seed_family_amplitudes(family, checked, xp=xp)
+    return _cofactor_seed_family_amplitudes(
+        family,
+        checked,
+        sector_indices=sector_indices,
+        coupling_term_indices=selected_terms,
+        xp=xp,
+    )
 
 
 def _cofactor_seed_family_amplitudes(
     family: JKCFSeedFamily,
     checked: object,
     *,
+    sector_indices: tuple[int, ...] = (0, 1, 2, 3, 4, 5),
+    coupling_term_indices: tuple[int | None, ...] | None = None,
     xp: Any,
 ) -> object:
     """Evaluate over an already validated scalar-ring spinor matrix."""
@@ -177,43 +220,65 @@ def _cofactor_seed_family_amplitudes(
         ]
         for first in range(n_electrons)
     ]
+    excited_requested = any(index != 0 for index in sector_indices)
     jastrow: list[object] = []
     derivative_u: list[object] = []
     derivative_v: list[object] = []
-    for particle in range(n_electrons):
-        others = [index for index in range(n_electrons) if index != particle]
-        factors = [delta[particle][other] for other in others]
-        jastrow.append(_product(factors))
-        derivative_u.append(
-            sum(
-                checked[other][1]
-                * _product(
-                    [factor for index, factor in enumerate(factors) if index != slot]
+    if excited_requested:
+        for particle in range(n_electrons):
+            others = [index for index in range(n_electrons) if index != particle]
+            factors = [delta[particle][other] for other in others]
+            jastrow.append(_product(factors))
+            derivative_u.append(
+                sum(
+                    checked[other][1]
+                    * _product(
+                        [
+                            factor
+                            for index, factor in enumerate(factors)
+                            if index != slot
+                        ]
+                    )
+                    for slot, other in enumerate(others)
                 )
-                for slot, other in enumerate(others)
             )
-        )
-        derivative_v.append(
-            sum(
-                -checked[other][0]
-                * _product(
-                    [factor for index, factor in enumerate(factors) if index != slot]
+            derivative_v.append(
+                sum(
+                    -checked[other][0]
+                    * _product(
+                        [
+                            factor
+                            for index, factor in enumerate(factors)
+                            if index != slot
+                        ]
+                    )
+                    for slot, other in enumerate(others)
                 )
-                for slot, other in enumerate(others)
             )
-        )
 
-    ground = _product(
-        [
-            delta[first][second] ** 3
-            for first in range(n_electrons)
-            for second in range(first + 1, n_electrons)
-        ]
+    values: list[object] = []
+    selected_terms = (
+        (None,) * len(sector_indices)
+        if coupling_term_indices is None
+        else coupling_term_indices
     )
-    tower: list[object] = []
-    for total_m in _L2_COMPONENTS:
+    for sector_index, term_index in zip(sector_indices, selected_terms, strict=True):
+        if sector_index == 0:
+            values.append(
+                _product(
+                    [
+                        delta[first][second] ** 3
+                        for first in range(n_electrons)
+                        for second in range(first + 1, n_electrons)
+                    ]
+                )
+            )
+            continue
+        total_m = _L2_COMPONENTS[sector_index - 1]
         value: object = 0.0
-        for term in family._couplings[total_m]:
+        terms = family._couplings[total_m]
+        selected = terms if term_index is None else (terms[term_index],)
+        for term in selected:
             value = value + term.coefficient * _replacement_determinant(
                 family,
                 checked,
@@ -225,8 +290,8 @@ def _cofactor_seed_family_amplitudes(
                 particle_twice_m=term.particle_twice_m,
                 xp=xp,
             )
-        tower.append(value)
-    return xp.stack([ground, *tower])
+        values.append(value)
+    return xp.stack(values)
 
 
 __all__ = ["cofactor_seed_family_amplitudes"]
