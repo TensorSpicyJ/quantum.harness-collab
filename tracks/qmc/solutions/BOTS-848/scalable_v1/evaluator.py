@@ -241,6 +241,18 @@ def evaluate_candidate(
     )
 
     pre_reveal = evaluate_pre_reveal(evidence, protocol, audit)
+    pre_gates = pre_reveal.get("gates")
+    if not isinstance(pre_gates, Mapping):
+        raise ValueError("pre-reveal gates are missing")
+    failed = sorted(
+        name
+        for name, value in pre_gates.items()
+        if name != "ed_crosscheck_valid" and value is not True
+    )
+    if pre_gates.get("ed_crosscheck_valid") != "pending":
+        failed.append("ed_crosscheck_valid_not_pending")
+    if failed:
+        raise ValueError(f"pre-reveal gate failure: {', '.join(failed)}")
     if progress is not None:
         progress("reveal: loading ED oracle after audit")
     oracle_text = Path(oracle_path).read_text(encoding="utf-8")

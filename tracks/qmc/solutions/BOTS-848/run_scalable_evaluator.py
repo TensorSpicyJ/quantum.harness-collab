@@ -6,11 +6,12 @@ import importlib
 from pathlib import Path
 from typing import Any
 
+from scalable_v1.audit import verify_manifest
 from scalable_v1.evaluator import evaluate_candidate, write_json_report
 from scalable_v1.protocol import ProtocolConfig, load_protocol
 
 
-CandidateFactory = Callable[[ProtocolConfig, int], tuple[Any, Any]]
+CandidateFactory = Callable[..., tuple[Any, Any]]
 
 
 def load_factory(specification: str) -> CandidateFactory:
@@ -50,8 +51,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     if arguments.training_seed not in protocol.training["seeds"]:
         parser.error("training seed must be one of the frozen protocol seeds")
 
+    audit = verify_manifest(
+        arguments.manifest,
+        project_root=arguments.project_root,
+        protocol=protocol,
+        expected_training_seed=arguments.training_seed,
+    )
+    if not audit.valid or audit.artifact_paths is None:
+        raise ValueError(f"manifest audit failed before factory: {'; '.join(audit.issues)}")
     factory = load_factory(arguments.candidate)
-    candidate, diagnostics = factory(protocol, arguments.training_seed)
+    candidate, diagnostics = factory(
+        protocol,
+        arguments.training_seed,
+        verified_artifacts=dict(audit.artifact_paths),
+    )
     record = evaluate_candidate(
         candidate=candidate,
         diagnostics=diagnostics,

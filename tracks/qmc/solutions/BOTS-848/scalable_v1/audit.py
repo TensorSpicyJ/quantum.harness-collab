@@ -7,6 +7,7 @@ import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Mapping
 
 from .protocol import ProtocolConfig
 
@@ -17,6 +18,7 @@ class AuditResult:
     issues: tuple[str, ...]
     manifest_sha256: str
     artifact_bytes: int = 0
+    artifact_paths: Mapping[str, Path] | None = None
 
 
 def sha256_file(path: Path) -> str:
@@ -193,6 +195,7 @@ def verify_manifest(
     if set(artifact_roles) != expected_roles or len(artifact_roles) != len(expected_roles):
         issues.append("artifact roles mismatch")
     artifact_bytes = 0
+    artifact_paths: dict[str, Path] = {}
     run_root = manifest_path.parent.resolve()
     for item in artifact_items:
         role = item.get("role")
@@ -207,10 +210,13 @@ def verify_manifest(
             )
             continue
         artifact_bytes += artifact_path.stat().st_size
+        if isinstance(role, str):
+            artifact_paths[role] = artifact_path
 
     return AuditResult(
         valid=not issues,
         issues=tuple(issues),
         manifest_sha256=sha256_file(manifest_path),
         artifact_bytes=artifact_bytes,
+        artifact_paths=artifact_paths,
     )

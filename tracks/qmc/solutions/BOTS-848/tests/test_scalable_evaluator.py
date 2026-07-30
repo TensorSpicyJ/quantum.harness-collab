@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from scalable_v1.audit import freeze_manifest
+from scalable_v1.audit import AuditResult, freeze_manifest
 from scalable_v1.contracts import (
     ConstructionCertificate,
     ResourceMetrics,
@@ -500,12 +500,12 @@ def test_cli_roundtrip_with_an_in_memory_synthetic_factory(
 ) -> None:
     project_root, _, manifest_path, oracle_path, protocol = make_frozen_run(tmp_path)
     module = types.ModuleType("synthetic_scalable_candidate")
-    factory_calls: list[tuple[str, int]] = []
+    factory_calls: list[tuple[str, int, Path]] = []
 
     def factory(
-        received_protocol: ProtocolConfig, seed: int
+        received_protocol: ProtocolConfig, seed: int, *, verified_artifacts: dict[str, Path]
     ) -> tuple[FakeCandidate, FakeDiagnostics]:
-        factory_calls.append((received_protocol.sha256, seed))
+        factory_calls.append((received_protocol.sha256, seed, verified_artifacts["checkpoint"]))
         return FakeCandidate(), FakeDiagnostics()
 
     module.factory = factory  # type: ignore[attr-defined]
@@ -531,7 +531,7 @@ def test_cli_roundtrip_with_an_in_memory_synthetic_factory(
 
     restored = json.loads(output.read_text(encoding="utf-8"))
     assert exit_code == 0
-    assert factory_calls == [(protocol.sha256, 848)]
+    assert factory_calls == [(protocol.sha256, 848, (manifest_path.parent / "checkpoint.bin").resolve())]
     assert restored["schema_version"] == "challenge-15-scalable-v1.0"
     assert len(restored["protocol_sha256"]) == 64
     assert restored["blindness"]["human_blind"] is False
@@ -552,3 +552,50 @@ def test_cli_roundtrip_with_an_in_memory_synthetic_factory(
 def test_load_factory_rejects_a_non_module_factory_specification() -> None:
     with pytest.raises(ValueError, match="module:factory"):
         load_factory("synthetic_scalable_candidate")
+
+
+def test_failed_pre_reveal_gate_does_not_read_or_load_oracle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    protocol = load_protocol()
+    monkeypatch.setattr(
+        "scalable_v1.evaluator.verify_manifest",
+        lambda *args, **kwargs: AuditResult(True, (), "manifest"),
+    )
+    monkeypatch.setattr(
+        "scalable_v1.evaluator.collect_evidence",
+        lambda **kwargs: {
+            "resources": {
+                "wall_seconds": 1.0,
+                "peak_rss_bytes": 1,
+                "checkpoint_bytes": 1,
+                "effective_sample_size": 1.0,
+            }
+        },
+    )
+    gates = {name: True for name in FINAL_GATE_NAMES if name != "scalable_v1_pass"}
+    gates["ed_crosscheck_valid"] = "pending"
+    gates["resource_budget_valid"] = False
+    monkeypatch.setattr(
+        "scalable_v1.evaluator.evaluate_pre_reveal",
+        lambda *args, **kwargs: {"gates": gates},
+    )
+    loader_called = False
+
+    def forbidden_loader(text: str):
+        nonlocal loader_called
+        loader_called = True
+        raise AssertionError("oracle loader must not run")
+
+    with pytest.raises(ValueError, match="pre-reveal gate failure.*resource_budget_valid"):
+        evaluate_candidate(
+            candidate=FakeCandidate(),
+            diagnostics=FakeDiagnostics(),
+            protocol=protocol,
+            manifest_path=tmp_path / "manifest.json",
+            project_root=tmp_path,
+            oracle_path=tmp_path / "must-not-be-read.json",
+            training_seed=848,
+            oracle_loader=forbidden_loader,
+        )
+    assert loader_called is False

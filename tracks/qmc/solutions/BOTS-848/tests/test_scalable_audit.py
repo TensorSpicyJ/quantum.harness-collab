@@ -71,6 +71,9 @@ def test_clean_manifest_freezes_and_verifies_candidate_artifacts(tmp_path: Path)
     assert result.issues == ()
     assert result.manifest_sha256 == sha256_file(manifest_path)
     assert result.artifact_bytes == sum(path.stat().st_size for path in artifacts.values())
+    assert result.artifact_paths == {
+        role: path.resolve() for role, path in artifacts.items()
+    }
 
 
 def test_freeze_manifest_preserves_old_target_when_atomic_replace_fails(
